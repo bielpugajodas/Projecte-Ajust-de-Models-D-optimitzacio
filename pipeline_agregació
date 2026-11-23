@@ -1,0 +1,146 @@
+"""Pipeline per afegir una columna de prioritat (1-5) a les instàncies VRPTW de CVRPLIB."""
+
+import argparse
+import random
+from pathlib import Path
+
+import pandas as pd
+
+PRIORITY_LEVELS = [1, 2, 3, 4, 5]
+# Pesos crescents: hi ha menys prioritat 1 (alta) que prioritat 5 (baixa).
+PRIORITY_WEIGHTS = [0.10, 0.15, 0.20, 0.25, 0.30]
+DEPOT_PRIORITY = 5
+COLUMNS = ["CUST_NO", "XCOORD", "YCOORD", "DEMAND", "READY_TIME", "DUE_DATE", "SERVICE_TIME"]
+
+
+def parse_instance(path):
+    """Llegeix un fitxer d'instància VRPTW en format CVRPLIB.
+
+    Args:
+        path: Ruta al fitxer de text de la instància.
+
+    Returns:
+        Tupla (vehicles, capacitat, DataFrame amb una fila per node).
+    """
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    vehicles = None
+    capacity = None
+    rows = []
+    in_table = False
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            if in_table and rows:
+                break
+            continue
+
+        if stripped.startswith("NUMBER") and "CAPACITY" in stripped:
+            values = lines[i + 1].split()
+            vehicles = int(values[0])
+            capacity = int(values[1])
+            continue
+
+        if stripped.startswith("CUST NO."):
+            in_table = True
+            continue
+
+        if in_table:
+            values = stripped.split()
+            if len(values) < len(COLUMNS):
+                break
+            rows.append([float(v) for v in values[:len(COLUMNS)]])
+
+    df = pd.DataFrame(rows, columns=COLUMNS)
+    df["CUST_NO"] = df["CUST_NO"].astype(int)
+    return vehicles, capacity, df
+
+
+def assign_priorities(num_customers, seed):
+    """Genera prioritats 1-5 amb distribució ponderada i reproduïble.
+
+    Args:
+        num_customers: Nombre de clients (sense dipòsit) a etiquetar.
+        seed: Llavor del generador aleatori.
+
+    Returns:
+        Llista d'enters entre 1 i 5 amb una longitud igual a num_customers.
+    """
+    rng = random.Random(seed)
+    priorities = []
+    for _ in range(num_customers):
+        draw = rng.random()
+        cumulative = 0.0
+        chosen = PRIORITY_LEVELS[-1]
+        for level, weight in zip(PRIORITY_LEVELS, PRIORITY_WEIGHTS):
+            cumulative += weight
+            if draw < cumulative:
+                chosen = level
+                break
+        priorities.append(chosen)
+    return priorities
+
+
+def add_priority_feature(df, seed):
+    """Afegeix la columna PRIORITY al DataFrame. El dipòsit (CUST_NO 0) rep DEPOT_PRIORITY.
+
+    Args:
+        df: DataFrame amb totes les columnes de la instància.
+        seed: Llavor per a la generació de prioritats.
+
+    Returns:
+        Nou DataFrame amb la columna PRIORITY de tipus int.
+    """
+    result = df.copy()
+    customer_mask = result["CUST_NO"] != 0
+    num_customers = int(customer_mask.sum())
+    customer_priorities = assign_priorities(num_customers, seed)
+
+    priority_column = []
+    customer_index = 0
+    for is_customer in customer_mask:
+        if is_customer:
+            priority_column.append(customer_priorities[customer_index])
+            customer_index += 1
+        else:
+            priority_column.append(DEPOT_PRIORITY)
+
+    result["PRIORITY"] = pd.Series(priority_column, index=result.index, dtype="int64")
+    return result
+
+
+def run_pipeline(input_path, output_path, seed):
+    """Executa la pipeline completa: lectura, enriquiment i exportació a CSV.
+
+    Args:
+        input_path: Ruta al fitxer d'instància descarregat.
+        output_path: Ruta del CSV de sortida.
+        seed: Llavor per a la generació de prioritats.
+
+    Returns:
+        DataFrame final amb totes les features i la columna PRIORITY.
+    """
+    vehicles, capacity, df = parse_instance(input_path)
+    df = add_priority_feature(df, seed)
+    df.to_csv(output_path, index=False)
+
+    print(f"Vehicles: {vehicles}, capacitat: {capacity}, nodes: {len(df)}")
+    counts = df.loc[df["CUST_NO"] != 0, "PRIORITY"].value_counts().sort_index()
+    for level in PRIORITY_LEVELS:
+        print(f"Prioritat {level}: {int(counts.get(level, 0))} clients")
+    print(f"Fitxer desat a: {output_path}")
+    return df
+
+
+def main():
+    """Punt d'entrada per a la línia de comandes."""
+    parser = argparse.ArgumentParser(description="Afegeix la columna PRIORITY a una instància VRPTW.")
+    parser.add_argument("input", help="Fitxer d'instància descarregat de CVRPLIB")
+    parser.add_argument("-o", "--output", default="instancia_prioritat.csv", help="CSV de sortida")
+    parser.add_argument("-s", "--seed", type=int, default=42, help="Llavor aleatòria")
+    args = parser.parse_args()
+    run_pipeline(args.input, args.output, args.seed)
+
+
+if __name__ == "__main__":
+    main()
