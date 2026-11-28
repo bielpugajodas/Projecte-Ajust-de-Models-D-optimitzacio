@@ -14,6 +14,7 @@ amb w_i = 6 - PRIORITY_i i t_i = instant en què comença el servei al client i.
 import argparse
 import csv
 import math
+import random
 
 EPS = 1e-9
 MAX_PRIORITAT = 5
@@ -120,6 +121,25 @@ def ordenar_clients(inst, criteri):
     return sorted(clients, key=clau)
 
 
+def millor_insercio(rutes, resultats, c, inst, alfa, beta):
+    """Millor posició factible (menor increment de cost) per inserir el client c.
+
+    Returns:
+        None si no hi ha cap posició factible; si no, (delta, ruta, posició, resultat).
+    """
+    millor = None
+    for r, ruta in enumerate(rutes):
+        base = cost_ruta(resultats[r], alfa, beta)
+        for pos in range(len(ruta) + 1):
+            res = simular_ruta(ruta[:pos] + [c] + ruta[pos:], inst)
+            if res is None:
+                continue
+            delta = cost_ruta(res, alfa, beta) - base
+            if millor is None or delta < millor[0]:
+                millor = (delta, r, pos, res)
+    return millor
+
+
 def construir_solucio(inst, alfa, beta, criteri):
     """Heurística d'inserció seqüencial.
 
@@ -132,17 +152,7 @@ def construir_solucio(inst, alfa, beta, criteri):
     rutes, resultats = [], []
     no_servits = []
     for c in ordenar_clients(inst, criteri):
-        millor = None  # (delta, index_ruta, posicio, resultat)
-        for r, ruta in enumerate(rutes):
-            base = cost_ruta(resultats[r], alfa, beta)
-            for pos in range(len(ruta) + 1):
-                prova = ruta[:pos] + [c] + ruta[pos:]
-                res = simular_ruta(prova, inst)
-                if res is None:
-                    continue
-                delta = cost_ruta(res, alfa, beta) - base
-                if millor is None or delta < millor[0]:
-                    millor = (delta, r, pos, res)
+        millor = millor_insercio(rutes, resultats, c, inst, alfa, beta)
         if millor is not None:
             _, r, pos, res = millor
             rutes[r].insert(pos, c)
@@ -155,6 +165,192 @@ def construir_solucio(inst, alfa, beta, criteri):
                 rutes.append([c])
                 resultats.append(res)
     return rutes, no_servits
+
+
+# ------------------------------------------------------------ millora --
+# Fase 2: cerca local + eliminació de rutes + perturbació iterada (ILS).
+# Les solucions es comparen amb la clau (nombre de vehicles, cost objectiu).
+
+def _passada_relocate(rutes, res, inst, alfa, beta):
+    """Mou cada client a la millor posició (de qualsevol ruta) si el cost baixa."""
+    canvis = 0
+    for c in range(1, inst["n"] + 1):
+        r1 = next(k for k, r in enumerate(rutes) if c in r)
+        i = rutes[r1].index(c)
+        sense = rutes[r1][:i] + rutes[r1][i + 1:]
+        res_sense = simular_ruta(sense, inst)   # treure un client sempre és factible
+        cost1 = cost_ruta(res[r1], alfa, beta)
+        millor = None                           # (delta, ruta, posició, res_nou)
+        for r2 in range(len(rutes)):
+            if r2 == r1:
+                base, destí = cost1, sense
+            else:
+                base = cost1 + cost_ruta(res[r2], alfa, beta)
+                destí = rutes[r2]
+            for pos in range(len(destí) + 1):
+                if r2 == r1 and pos == i:
+                    continue
+                nou = simular_ruta(destí[:pos] + [c] + destí[pos:], inst)
+                if nou is None:
+                    continue
+                if r2 == r1:
+                    delta = cost_ruta(nou, alfa, beta) - base
+                else:
+                    delta = cost_ruta(res_sense, alfa, beta) + cost_ruta(nou, alfa, beta) - base
+                if delta < -1e-7 and (millor is None or delta < millor[0]):
+                    millor = (delta, r2, pos, nou)
+        if millor is not None:
+            _, r2, pos, nou = millor
+            rutes[r1] = sense
+            res[r1] = res_sense
+            if r2 == r1:
+                rutes[r1] = sense[:pos] + [c] + sense[pos:]
+                res[r1] = nou
+            else:
+                rutes[r2].insert(pos, c)
+                res[r2] = nou
+            canvis += 1
+    return canvis
+
+
+def _passada_dues_rutes(rutes, res, inst, alfa, beta):
+    """Per a cada parella de rutes prova intercanviar dos clients (swap) i
+    intercanviar cues (2-opt*). Aplica la primera millora trobada de cada parella."""
+    canvis = 0
+    for r1 in range(len(rutes)):
+        for r2 in range(r1 + 1, len(rutes)):
+            if not rutes[r1] and not rutes[r2]:
+                continue
+            base = cost_ruta(res[r1], alfa, beta) + cost_ruta(res[r2], alfa, beta)
+            trobat = None
+            A, B = rutes[r1], rutes[r2]
+            candidats = []
+            for i in range(len(A)):                      # swap de dos clients
+                for j in range(len(B)):
+                    candidats.append((A[:i] + [B[j]] + A[i + 1:], B[:j] + [A[i]] + B[j + 1:]))
+            for i in range(len(A) + 1):                  # 2-opt*: intercanvi de cues
+                for j in range(len(B) + 1):
+                    if (i == 0 and j == 0) or (i == len(A) and j == len(B)):
+                        continue
+                    candidats.append((A[:i] + B[j:], B[:j] + A[i:]))
+            for n1, n2 in candidats:
+                s1 = simular_ruta(n1, inst)
+                if s1 is None:
+                    continue
+                s2 = simular_ruta(n2, inst)
+                if s2 is None:
+                    continue
+                delta = cost_ruta(s1, alfa, beta) + cost_ruta(s2, alfa, beta) - base
+                if delta < -1e-7 and (trobat is None or delta < trobat[0]):
+                    trobat = (delta, n1, n2, s1, s2)
+            if trobat is not None:
+                _, rutes[r1], rutes[r2], res[r1], res[r2] = trobat
+                canvis += 1
+    return canvis
+
+
+def cerca_local(rutes, inst, alfa, beta):
+    """Aplica relocate, swap i 2-opt* fins que cap operador millora el cost."""
+    rutes = [list(r) for r in rutes]
+    res = [simular_ruta(r, inst) for r in rutes]
+    while True:
+        canvis = _passada_relocate(rutes, res, inst, alfa, beta)
+        canvis += _passada_dues_rutes(rutes, res, inst, alfa, beta)
+        viu = [k for k, r in enumerate(rutes) if r]
+        rutes, res = [rutes[k] for k in viu], [res[k] for k in viu]
+        if canvis == 0:
+            return rutes
+
+
+def eliminar_rutes(rutes, inst, alfa, beta):
+    """Intenta suprimir rutes reinserint els seus clients a les altres (menys vehicles)."""
+    rutes = [list(r) for r in rutes]
+    while True:
+        eliminada = False
+        for k in sorted(range(len(rutes)), key=lambda k: len(rutes[k])):
+            altres = [list(r) for i, r in enumerate(rutes) if i != k]
+            res = [simular_ruta(r, inst) for r in altres]
+            ok = True
+            for c in sorted(rutes[k], key=lambda c: (inst["p"][c], inst["d"][c])):
+                m = millor_insercio(altres, res, c, inst, alfa, beta)
+                if m is None:
+                    ok = False
+                    break
+                _, r, pos, nou = m
+                altres[r].insert(pos, c)
+                res[r] = nou
+            if ok:
+                rutes, eliminada = altres, True
+                break
+        if not eliminada:
+            return rutes
+
+
+def clau_solucio(rutes, inst, alfa, beta):
+    """Clau de comparació: primer menys vehicles, després menor cost objectiu."""
+    cost = sum(cost_ruta(simular_ruta(r, inst), alfa, beta) for r in rutes)
+    return (len(rutes), cost)
+
+
+def _millorar_complet(rutes, inst, alfa, beta, eliminar):
+    """Cerca local i (opcionalment) eliminació de rutes, repetides fins estabilitzar-se."""
+    rutes = cerca_local(rutes, inst, alfa, beta)
+    while eliminar:
+        menys = eliminar_rutes(rutes, inst, alfa, beta)
+        if len(menys) == len(rutes):
+            break
+        rutes = cerca_local(menys, inst, alfa, beta)
+    return rutes
+
+
+def _perturbar(rutes, inst, alfa, beta, rng):
+    """Treu un grup de clients propers entre si i els reinsereix en la millor posició."""
+    n = inst["n"]
+    llavor = rng.randint(1, n)
+    k = rng.randint(3, max(4, n // 12))
+    veins = sorted(range(1, n + 1), key=lambda c: inst["D"][llavor][c])[:k]
+    treure = set(veins)
+    rutes = [[c for c in r if c not in treure] for r in rutes]
+    rutes = [r for r in rutes if r]
+    res = [simular_ruta(r, inst) for r in rutes]
+    ordre = veins[:]
+    rng.shuffle(ordre)
+    for c in ordre:
+        m = millor_insercio(rutes, res, c, inst, alfa, beta)
+        if m is not None:
+            _, r, pos, nou = m
+            rutes[r].insert(pos, c)
+            res[r] = nou
+        else:
+            rutes.append([c])
+            res.append(simular_ruta([c], inst))
+    return rutes
+
+
+def millorar_solucio(rutes, inst, alfa, beta, iteracions=50, llavor=42, eliminar=True):
+    """Millora una solució inicial amb cerca local + ILS.
+
+    Args:
+        rutes: Solució inicial (llista de rutes).
+        iteracions: Nombre de perturbacions de l'ILS (0 = només cerca local).
+        llavor: Llavor aleatòria (resultats reproduïbles).
+        eliminar: Si és cert, intenta reduir el nombre de vehicles.
+
+    Returns:
+        La millor solució trobada (mai pitjor que la inicial).
+    """
+    rng = random.Random(llavor)
+    actual = _millorar_complet(rutes, inst, alfa, beta, eliminar)
+    clau_actual = clau_solucio(actual, inst, alfa, beta)
+    for _ in range(iteracions):
+        cand = _perturbar(actual, inst, alfa, beta, rng)
+        if len(cand) > inst["K"]:
+            continue
+        cand = _millorar_complet(cand, inst, alfa, beta, eliminar)
+        clau_cand = clau_solucio(cand, inst, alfa, beta)
+        if clau_cand < clau_actual:
+            actual, clau_actual = cand, clau_cand
+    return actual
 
 
 # ------------------------------------------------------------ verificació --
@@ -253,6 +449,11 @@ def main():
     ap.add_argument("--vehicles", type=int, default=25, help="Màxim de vehicles K (defecte 25)")
     ap.add_argument("--ordre", choices=["prioritat", "termini", "mixt"], default="mixt",
                     help="Ordre d'inserció dels clients (defecte mixt)")
+    ap.add_argument("--iteracions", type=int, default=600,
+                    help="Iteracions de l'ILS (0 = només cerca local, -1 = sense millora; defecte 600, uns 40 s)")
+    ap.add_argument("--llavor", type=int, default=42, help="Llavor de l'ILS (defecte 42)")
+    ap.add_argument("--no-eliminar", action="store_true",
+                    help="No intentis reduir el nombre de vehicles")
     ap.add_argument("-o", "--sortida", default="solucio_rutes.csv", help="CSV amb les rutes")
     args = ap.parse_args()
 
@@ -261,6 +462,13 @@ def main():
     if no_servits:
         print(f"ATENCIÓ: no s'han pogut col·locar {len(no_servits)} clients: {no_servits}")
         return
+    inicial = resumir(rutes, inst, args.alfa, args.beta)
+    if args.iteracions >= 0:
+        rutes = millorar_solucio(rutes, inst, args.alfa, args.beta, args.iteracions,
+                                 args.llavor, not args.no_eliminar)
+        print(f"Construcció inicial: {inicial['vehicles']} vehicles, "
+              f"distància {inicial['distancia']:.2f}, cost {inicial['cost']:.2f}")
+        print("Després de la millora:")
     errors = verificar(rutes, inst)
     resum = resumir(rutes, inst, args.alfa, args.beta)
     mostrar(rutes, resum)
