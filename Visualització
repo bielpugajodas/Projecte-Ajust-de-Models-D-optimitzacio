@@ -1,0 +1,279 @@
+from pathlib import Path
+
+code = r'''"""
+Visualització de les rutes d'entrega del projecte VRPTW.
+
+Ús:
+    python visualitzacio.py instancia_prioritat.csv solucio_rutes.csv
+    python visualitzacio.py instancia_prioritat.csv solucio_rutes.csv --labels
+    python visualitzacio.py instancia_prioritat.csv solucio_rutes.csv --output rutes.png
+"""
+
+import argparse
+import csv
+import math
+from collections import defaultdict
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+
+
+def llegir_instancia(path):
+    """Llegeix les coordenades i prioritats del CSV generat pel pipeline."""
+    with open(path, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    clients = {}
+    for row in rows:
+        client = int(row["CUST_NO"])
+        clients[client] = {
+            "x": float(row["XCOORD"]),
+            "y": float(row["YCOORD"]),
+            "priority": int(row["PRIORITY"]) if row.get("PRIORITY") else None,
+        }
+
+    if 0 not in clients:
+        raise ValueError("La instància ha de contenir el node 0 (dipòsit).")
+    return clients
+
+
+def llegir_solucio(path):
+    """Llegeix el CSV de sortida de heuristica.py i reconstrueix les rutes."""
+    routes = defaultdict(list)
+    late_clients = set()
+
+    with open(path, newline="", encoding="utf-8") as f:
+        rows = csv.DictReader(f)
+        required = {"ruta", "ordre", "client"}
+        if not required.issubset(rows.fieldnames or []):
+            raise ValueError(
+                "El fitxer de solució ha de contenir les columnes "
+                "'ruta', 'ordre' i 'client'. Executa primer heuristica.py."
+            )
+
+        for row in rows:
+            route_id = int(row["ruta"])
+            order = int(row["ordre"])
+            client = int(row["client"])
+            routes[route_id].append((order, client))
+
+            if row.get("retard") and float(row["retard"]) > 1e-9:
+                late_clients.add(client)
+
+    ordered_routes = {
+        route_id: [client for _, client in sorted(visits)]
+        for route_id, visits in sorted(routes.items())
+    }
+    return ordered_routes, late_clients
+
+
+def calcular_distancia(routes, clients):
+    total = 0.0
+    for route in routes.values():
+        sequence = [0] + route + [0]
+        for a, b in zip(sequence, sequence[1:]):
+            dx = clients[a]["x"] - clients[b]["x"]
+            dy = clients[a]["y"] - clients[b]["y"]
+            total += math.hypot(dx, dy)
+    return total
+
+
+def visualitzar_rutes(instance_path, solution_path, output_path="rutes_vrptw.png",
+                      labels=False):
+    clients = llegir_instancia(instance_path)
+    routes, late_clients = llegir_solucio(solution_path)
+
+    missing = sorted(
+        client
+        for route in routes.values()
+        for client in route
+        if client not in clients
+    )
+    if missing:
+        raise ValueError(f"No hi ha coordenades per als clients: {missing}")
+
+    depot = clients[0]
+    fig, ax = plt.subplots(figsize=(13, 9))
+    palette = plt.get_cmap("tab20")
+    priority_markers = {1: "o", 2: "s", 3: "^", 4: "D", 5: "v"}
+
+    # Dibuixa cada ruta amb un color diferent.
+    for index, (route_id, route) in enumerate(routes.items()):
+        color = palette(index % 20)
+        sequence = [0] + route + [0]
+        xs = [clients[c]["x"] for c in sequence]
+        ys = [clients[c]["y"] for c in sequence]
+
+        ax.plot(
+            xs, ys,
+            color=color,
+            linewidth=1.5,
+            alpha=0.75,
+            zorder=1,
+            label=f"Vehicle {route_id}",
+        )
+
+        # Fletxes petites per indicar el sentit de circulació.
+        for i in range(len(sequence) - 1):
+            x1, y1 = clients[sequence[i]]["x"], clients[sequence[i]]["y"]
+            x2, y2 = clients[sequence[i + 1]]["x"], clients[sequence[i + 1]]["y"]
+            ax.annotate(
+                "",
+                xy=(x1 + 0.72 * (x2 - x1), y1 + 0.72 * (y2 - y1)),
+                xytext=(x1 + 0.58 * (x2 - x1), y1 + 0.58 * (y2 - y1)),
+                arrowprops={"arrowstyle": "->", "color": color, "lw": 1.2},
+                zorder=2,
+            )
+
+    # Dibuixa els clients per prioritat; les formes permeten distingir-les.
+    for priority, marker in priority_markers.items():
+        ids = [
+            c for c, data in clients.items()
+            if c != 0 and data["priority"] == priority
+        ]
+        if not ids:
+            continue
+        ax.scatter(
+            [clients[c]["x"] for c in ids],
+            [clients[c]["y"] for c in ids],
+            marker=marker,
+            s=43,
+            facecolor="white",
+            edgecolor="black",
+            linewidth=0.8,
+            zorder=3,
+        )
+
+    # Els clients tardans es ressalten amb una creu vermella.
+    if late_clients:
+        ax.scatter(
+            [clients[c]["x"] for c in late_clients],
+            [clients[c]["y"] for c in late_clients],
+            marker="x",
+            s=75,
+            color="red",
+            linewidth=1.8,
+            zorder=5,
+        )
+
+    # El dipòsit es dibuixa per sobre de la resta de punts.
+    ax.scatter(
+        depot["x"], depot["y"],
+        marker="*",
+        s=300,
+        color="gold",
+        edgecolor="black",
+        linewidth=1.0,
+        zorder=6,
+        label="Dipòsit",
+    )
+
+    if labels:
+        for client, data in clients.items():
+            if client != 0:
+                ax.annotate(
+                    str(client),
+                    (data["x"], data["y"]),
+                    xytext=(4, 4),
+                    textcoords="offset points",
+                    fontsize=7,
+                    alpha=0.8,
+                )
+        ax.annotate(
+            "Dipòsit (0)",
+            (depot["x"], depot["y"]),
+            xytext=(7, 7),
+            textcoords="offset points",
+            fontsize=9,
+            fontweight="bold",
+        )
+
+    # Llegendes separades: vehicles i prioritats.
+    route_handles, route_labels = ax.get_legend_handles_labels()
+    priority_handles = [
+        Line2D(
+            [0], [0], marker=marker, linestyle="None",
+            markerfacecolor="white", markeredgecolor="black",
+            label=f"Prioritat {priority}",
+        )
+        for priority, marker in priority_markers.items()
+    ]
+    priority_handles.extend([
+        Line2D(
+            [0], [0], marker="x", linestyle="None",
+            color="red", markersize=8, label="Client tardà",
+        ),
+        Line2D(
+            [0], [0], marker="*", linestyle="None",
+            color="gold", markeredgecolor="black",
+            markersize=14, label="Dipòsit",
+        ),
+    ])
+
+    first_legend = ax.legend(
+        route_handles, route_labels,
+        title="Rutes", loc="upper left",
+        bbox_to_anchor=(1.02, 1.0), fontsize=8,
+    )
+    ax.add_artist(first_legend)
+    ax.legend(
+        handles=priority_handles,
+        title="Llegenda de clients",
+        loc="lower left",
+        bbox_to_anchor=(1.02, 0.0),
+        fontsize=8,
+    )
+
+    distance = calcular_distancia(routes, clients)
+    title = (
+        f"Rutes d'entrega VRPTW | {len(routes)} vehicles | "
+        f"Distància: {distance:.2f} | "
+        f"Clients tardans: {len(late_clients)}"
+    )
+    ax.set_title(title, fontsize=13, pad=14)
+    ax.set_xlabel("Coordenada X")
+    ax.set_ylabel("Coordenada Y")
+    ax.grid(True, linestyle="--", alpha=0.25)
+    ax.set_aspect("equal", adjustable="datalim")
+    fig.tight_layout()
+
+    output = Path(output_path)
+    fig.savefig(output, dpi=300, bbox_inches="tight")
+    print(f"Visualització desada a: {output.resolve()}")
+    print(f"Vehicles: {len(routes)}")
+    print(f"Distància total: {distance:.2f}")
+    print(f"Clients tardans: {len(late_clients)}")
+    plt.show()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Representa gràficament les rutes generades per heuristica.py."
+    )
+    parser.add_argument("instancia", help="CSV d'entrada amb coordenades i prioritats")
+    parser.add_argument("solucio", help="CSV de sortida solucio_rutes.csv")
+    parser.add_argument(
+        "--output", default="rutes_vrptw.png",
+        help="Nom del fitxer d'imatge de sortida (defecte: rutes_vrptw.png)",
+    )
+    parser.add_argument(
+        "--labels", action="store_true",
+        help="Mostra els identificadors dels 100 clients",
+    )
+    args = parser.parse_args()
+
+    visualitzar_rutes(
+        args.instancia,
+        args.solucio,
+        output_path=args.output,
+        labels=args.labels,
+    )
+
+
+if __name__ == "__main__":
+    main()
+'''
+path = Path("/mnt/data/visualitzacio.py")
+path.write_text(code, encoding="utf-8")
+print(f"Created {path} ({len(code.splitlines())} lines)")
