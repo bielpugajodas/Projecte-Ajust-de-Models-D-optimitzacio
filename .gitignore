@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+solucio_rutes.csv
+rutes_vrptw.png
