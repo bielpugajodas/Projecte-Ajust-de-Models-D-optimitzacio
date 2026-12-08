@@ -105,8 +105,8 @@ def resoldre(inst, alfa=1.0, beta=10.0, gamma=0.0, solver="appsi_highs", temps_l
     """
     m = construir_model(inst, alfa, beta, gamma)
     opt = pyo.SolverFactory(solver)
-    if solver.endswith("highs"):
-        opt.config.time_limit = temps_limit
+    if solver == "appsi_highs":
+        opt.highs_options["time_limit"] = float(temps_limit)   # config.time_limit no s'aplica
     elif solver == "cbc":
         opt.options["seconds"] = temps_limit
     elif solver == "glpk":

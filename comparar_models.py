@@ -21,6 +21,7 @@ I es fan aquestes comprovacions (si alguna falla, el programa acaba amb error):
 import argparse
 import csv
 import time
+from multiprocessing import Pool
 from pathlib import Path
 
 from dades import ARREL, carregar_instancia, heuristica, retallar
@@ -57,6 +58,69 @@ def heuristica_resol(inst, pes, iteracions):
     return rutes, time.perf_counter() - t0
 
 
+def una_prova(tasca):
+    """Resol una combinació (instància, clients, beta) amb els quatre mètodes i la comprova."""
+    nom, n, beta, args = tasca
+    inst = retallar(carregar_instancia(ARREL / "Data" / "solomon" / f"{nom}.csv"), n)
+    fila = {"instancia": nom, "clients": n, "beta": beta}
+    pes = heuristica.Pesos(args.alfa, beta, 0.0)
+
+    rutes_h, t_h = heuristica_resol(inst, pes, args.iteracions)
+    _, dist_h, pond_h, cost_h = avaluar_rutes(rutes_h, inst, pes)
+    fila.update(heur_cost=cost_h, heur_dist=dist_h, heur_retard_pond=pond_h,
+                heur_vehicles=len(rutes_h), heur_temps=t_h)
+
+    rp = model_pyomo.resoldre(inst, args.alfa, beta, 0.0, temps_limit=args.temps_limit)
+    rl = model_linprog.resoldre(inst, args.alfa, beta, 0.0, "milp", args.temps_limit)
+    rr = model_linprog.resoldre(inst, args.alfa, beta, 0.0, "relaxacio",
+                                args.temps_limit)
+    fila.update(relax_cota=rr.get("objectiu"), relax_fraccionaries=rr.get("fraccionaries"),
+                relax_temps=rr["temps"])
+
+    for etiqueta, r in (("pyomo", rp), ("linprog", rl)):
+        fila[f"{etiqueta}_estat"] = r["estat"]
+        fila[f"{etiqueta}_temps"] = r["temps"]
+        if r.get("rutes") is None:
+            continue
+        errors, dist, pond, cost = avaluar_rutes(r["rutes"], inst, pes)
+        if errors:
+            raise AssertionError(f"{etiqueta} {nom}-{n}: solució no vàlida {errors}")
+        desviacio_L = comprovar_retard(r, inst)
+        # El solver pot posar T_i més tard del necessari si no costa res; la
+        # simulació (inici el més aviat possible) mai té més retard que el solver.
+        if cost > r["objectiu"] + TOL * max(1.0, abs(cost)):
+            raise AssertionError(f"{etiqueta} {nom}-{n}: cost recalculat {cost:.4f} "
+                                 f"> objectiu del solver {r['objectiu']:.4f}")
+        fila.update({f"{etiqueta}_cost": r["objectiu"], f"{etiqueta}_cota": r.get("cota"),
+                     f"{etiqueta}_gap": r.get("gap"), f"{etiqueta}_dist": dist,
+                     f"{etiqueta}_retard_pond": pond,
+                     f"{etiqueta}_vehicles": len(r["rutes"]),
+                     f"{etiqueta}_max_err_L": desviacio_L})
+
+    optimal = [fila.get(f"{e}_cost") for e in ("pyomo", "linprog")
+               if "ptimal" in str(fila.get(f"{e}_estat", ""))]
+    if len(optimal) == 2 and abs(optimal[0] - optimal[1]) > TOL * max(1, optimal[0]):
+        raise AssertionError(f"{nom}-{n}: Pyomo {optimal[0]} != linprog {optimal[1]}")
+    if optimal:
+        millor = min(optimal)
+        assert cost_h >= millor - TOL * max(1, millor), "heurística millor que l'òptim?"
+        assert rr["objectiu"] <= millor + TOL * max(1, millor), "relaxació > òptim?"
+        fila["gap_heuristica_%"] = 100 * (cost_h - millor) / max(1e-9, millor)
+
+    return fila
+
+
+def desar(files, path):
+    """Desa les files (ordenades) al CSV."""
+    files = sorted(files, key=lambda f: (f["instancia"], f["clients"], f["beta"]))
+    claus = list(dict.fromkeys(k for f in files for k in f))
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=claus)
+        w.writeheader()
+        for fila in files:
+            w.writerow({k: (round(v, 4) if isinstance(v, float) else v) for k, v in fila.items()})
+
+
 def main():
     ap = argparse.ArgumentParser(description="Heurística vs Pyomo vs linprog en instàncies petites.")
     ap.add_argument("--instancies", nargs="+", default=["C101", "R101", "RC101", "R201"])
@@ -65,76 +129,25 @@ def main():
     ap.add_argument("--beta", nargs="+", type=float, default=[10.0])
     ap.add_argument("--temps-limit", type=float, default=120)
     ap.add_argument("--iteracions", type=int, default=200, help="Iteracions ILS de la heurística")
+    ap.add_argument("--processos", type=int, default=2, help="Proves en paral·lel")
     ap.add_argument("-o", "--sortida", default=str(ARREL / "Resultats" / "comparacio_models.csv"))
     args = ap.parse_args()
 
-    files = []
-    for nom in args.instancies:
-        completa = carregar_instancia(ARREL / "Data" / "solomon" / f"{nom}.csv")
-        for n in args.clients:
-            inst = retallar(completa, n)
-            for beta in args.beta:
-                pes = heuristica.Pesos(args.alfa, beta, 0.0)
-                fila = {"instancia": nom, "clients": n, "beta": beta}
-
-                rutes_h, t_h = heuristica_resol(inst, pes, args.iteracions)
-                _, dist_h, pond_h, cost_h = avaluar_rutes(rutes_h, inst, pes)
-                fila.update(heur_cost=cost_h, heur_dist=dist_h, heur_retard_pond=pond_h,
-                            heur_vehicles=len(rutes_h), heur_temps=t_h)
-
-                rp = model_pyomo.resoldre(inst, args.alfa, beta, 0.0, temps_limit=args.temps_limit)
-                rl = model_linprog.resoldre(inst, args.alfa, beta, 0.0, "milp", args.temps_limit)
-                rr = model_linprog.resoldre(inst, args.alfa, beta, 0.0, "relaxacio",
-                                            args.temps_limit)
-                fila.update(relax_cota=rr.get("objectiu"), relax_fraccionaries=rr.get("fraccionaries"),
-                            relax_temps=rr["temps"])
-
-                for etiqueta, r in (("pyomo", rp), ("linprog", rl)):
-                    fila[f"{etiqueta}_estat"] = r["estat"]
-                    fila[f"{etiqueta}_temps"] = r["temps"]
-                    if r.get("rutes") is None:
-                        continue
-                    errors, dist, pond, cost = avaluar_rutes(r["rutes"], inst, pes)
-                    if errors:
-                        raise AssertionError(f"{etiqueta} {nom}-{n}: solució no vàlida {errors}")
-                    desviacio_L = comprovar_retard(r, inst)
-                    # El solver pot posar T_i més tard del necessari si no costa res; la
-                    # simulació (inici el més aviat possible) mai té més retard que el solver.
-                    if cost > r["objectiu"] + TOL * max(1.0, abs(cost)):
-                        raise AssertionError(f"{etiqueta} {nom}-{n}: cost recalculat {cost:.4f} "
-                                             f"> objectiu del solver {r['objectiu']:.4f}")
-                    fila.update({f"{etiqueta}_cost": r["objectiu"], f"{etiqueta}_cota": r.get("cota"),
-                                 f"{etiqueta}_gap": r.get("gap"), f"{etiqueta}_dist": dist,
-                                 f"{etiqueta}_retard_pond": pond,
-                                 f"{etiqueta}_vehicles": len(r["rutes"]),
-                                 f"{etiqueta}_max_err_L": desviacio_L})
-
-                optimal = [fila.get(f"{e}_cost") for e in ("pyomo", "linprog")
-                           if "ptimal" in str(fila.get(f"{e}_estat", ""))]
-                if len(optimal) == 2 and abs(optimal[0] - optimal[1]) > TOL * max(1, optimal[0]):
-                    raise AssertionError(f"{nom}-{n}: Pyomo {optimal[0]} != linprog {optimal[1]}")
-                if optimal:
-                    millor = min(optimal)
-                    assert cost_h >= millor - TOL * max(1, millor), "heurística millor que l'òptim?"
-                    assert rr["objectiu"] <= millor + TOL * max(1, millor), "relaxació > òptim?"
-                    fila["gap_heuristica_%"] = 100 * (cost_h - millor) / max(1e-9, millor)
-
-                files.append(fila)
-                print(f"{nom:6s} n={n:3d} beta={beta:g} | heur {cost_h:9.2f} ({t_h:5.1f}s) | "
-                      f"pyomo {fila.get('pyomo_cost', float('nan')):9.2f} "
-                      f"({rp['temps']:6.1f}s, {rp['estat']}) | "
-                      f"linprog {fila.get('linprog_cost', float('nan')):9.2f} ({rl['temps']:6.1f}s) | "
-                      f"LP {rr.get('objectiu', float('nan')):9.2f} | "
-                      f"retard pond. òptim {fila.get('pyomo_retard_pond', float('nan')):.1f}",
-                      flush=True)
-
     Path(args.sortida).parent.mkdir(parents=True, exist_ok=True)
-    claus = list(dict.fromkeys(k for f in files for k in f))
-    with open(args.sortida, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=claus)
-        w.writeheader()
-        for fila in files:
-            w.writerow({k: (round(v, 4) if isinstance(v, float) else v) for k, v in fila.items()})
+    tasques = [(nom, n, beta, args) for nom in args.instancies for n in args.clients
+               for beta in args.beta]
+    files = []
+    with Pool(args.processos) as pool:
+        for fila in pool.imap_unordered(una_prova, tasques):
+            files.append(fila)
+            nan = float("nan")
+            print(f"{fila['instancia']:6s} n={fila['clients']:3d} beta={fila['beta']:<4g} | "
+                  f"heur {fila['heur_cost']:9.2f} ({fila['heur_temps']:5.1f}s) | "
+                  f"pyomo {fila.get('pyomo_cost', nan):9.2f} ({fila['pyomo_temps']:6.1f}s, "
+                  f"{fila['pyomo_estat']}) | linprog {fila.get('linprog_cost', nan):9.2f} "
+                  f"({fila['linprog_temps']:6.1f}s) | LP {fila.get('relax_cota') or nan:9.2f}",
+                  flush=True)
+            desar(files, args.sortida)   # es desa a cada pas
     print(f"\nTotes les comprovacions superades. Resultats a {args.sortida}")
 
 
