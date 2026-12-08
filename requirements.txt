@@ -1,0 +1,6 @@
+pandas
+numpy
+scipy>=1.9      # linprog amb integrality (HiGHS)
+pyomo>=6.7
+highspy         # solver HiGHS per a Pyomo (appsi_highs)
+matplotlib      # només per a la visualització
